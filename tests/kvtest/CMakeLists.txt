@@ -20,7 +20,8 @@ add_executable(kvtest
     src/pipeline/kv_worker.cpp
     src/pipeline/cache_reader.cpp
     src/pipeline/stop.cpp
-    src/rpc/http_server.cpp)
+    src/rpc/http_server.cpp
+    src/benchmark/benchmark_runner.cpp)
 
 target_include_directories(kvtest PRIVATE
     ${DATASYSTEM_SDK_DIR}/include

@@ -10,6 +10,26 @@
 
 using json = nlohmann::json;
 
+TestMode ParseTestMode(const std::string &s) {
+    if (s == "set_local") return TestMode::SET_LOCAL;
+    if (s == "set_remote") return TestMode::SET_REMOTE;
+    if (s == "get_local") return TestMode::GET_LOCAL;
+    if (s == "get_cross_node") return TestMode::GET_CROSS_NODE;
+    if (s == "get_remote_direct") return TestMode::GET_REMOTE_DIRECT;
+    if (s == "get_remote_cross") return TestMode::GET_REMOTE_CROSS;
+    return TestMode::NONE;
+}
+
+bool NeedsRemoteWorker(TestMode mode) {
+    return mode == TestMode::SET_REMOTE || mode == TestMode::GET_CROSS_NODE
+        || mode == TestMode::GET_REMOTE_DIRECT || mode == TestMode::GET_REMOTE_CROSS;
+}
+
+bool IsGetMode(TestMode mode) {
+    return mode == TestMode::GET_LOCAL || mode == TestMode::GET_CROSS_NODE
+        || mode == TestMode::GET_REMOTE_DIRECT || mode == TestMode::GET_REMOTE_CROSS;
+}
+
 uint64_t ParseSize(const std::string &str) {
     if (str.empty()) return 0;
 
@@ -148,6 +168,36 @@ bool LoadConfig(const std::string &path, Config &cfg) {
             }
         }
 
+        // Benchmark mode fields
+        if (j.contains("test_mode")) cfg.testMode = ParseTestMode(j["test_mode"].get<std::string>());
+        if (j.contains("num_threads")) cfg.numThreads = j["num_threads"];
+        if (j.contains("worker_memory_mb")) cfg.workerMemoryMb = j["worker_memory_mb"];
+        if (j.contains("duration_seconds")) cfg.durationSeconds = j["duration_seconds"];
+        if (j.contains("total_rounds")) cfg.totalRounds = j["total_rounds"];
+        if (j.contains("set_api")) cfg.setApi = j["set_api"].get<std::string>();
+        if (j.contains("cleanup_method")) cfg.cleanupMethod = j["cleanup_method"].get<std::string>();
+        if (j.contains("remote_worker") && j["remote_worker"].is_object()) {
+            const auto &rw = j["remote_worker"];
+            if (rw.contains("host")) cfg.remoteWorker.host = rw["host"].get<std::string>();
+            if (rw.contains("port")) cfg.remoteWorker.port = rw["port"];
+        }
+        if (j.contains("connect_options") && j["connect_options"].is_object()) {
+            const auto &co = j["connect_options"];
+            if (co.contains("connect_timeout_ms")) cfg.connectTimeoutMs = co["connect_timeout_ms"];
+            if (co.contains("request_timeout_ms")) cfg.requestTimeoutMs = co["request_timeout_ms"];
+            if (co.contains("enable_cross_node_connection")) cfg.enableCrossNodeConnection = co["enable_cross_node_connection"];
+            if (co.contains("fast_transport_mem_size")) {
+                const auto &ftm = co["fast_transport_mem_size"];
+                cfg.fastTransportMemSize = ftm.is_string() ? ParseSize(ftm.get<std::string>()) : ftm.get<int64_t>();
+            }
+        }
+        if (j.contains("set_param") && j["set_param"].is_object()) {
+            const auto &sp = j["set_param"];
+            if (sp.contains("ttl_second")) {
+                cfg.cleanupTtlSeconds = sp["ttl_second"];
+            }
+        }
+
         // Generate output directory: metrics_{ip}_{timestamp}
         if (cfg.outputDir.empty()) {
             std::string ip = cfg.etcdAddress;
@@ -241,6 +291,26 @@ bool LoadConfig(const std::string &path, Config &cfg) {
         SLOG_ERROR("max_key_pool_size (" << cfg.maxKeyPoolSize
                   << ") must be >= key_pool_size (" << cfg.keyPoolSize << ")");
         return false;
+    }
+
+    // Benchmark mode validation
+    if (cfg.testMode != TestMode::NONE) {
+        if (cfg.workerMemoryMb <= 0) {
+            SLOG_ERROR("worker_memory_mb required when test_mode is set");
+            return false;
+        }
+        if (NeedsRemoteWorker(cfg.testMode) && cfg.remoteWorker.host.empty()) {
+            SLOG_ERROR("remote_worker required for test_mode " << static_cast<int>(cfg.testMode));
+            return false;
+        }
+        if (cfg.cleanupMethod == "ttl" && cfg.cleanupTtlSeconds == 0) {
+            SLOG_ERROR("set_param.ttl_second must be > 0 when cleanup_method=ttl");
+            return false;
+        }
+        if (cfg.setApi != "string_view" && cfg.setApi != "create_buffer") {
+            SLOG_ERROR("set_api must be 'string_view' or 'create_buffer'");
+            return false;
+        }
     }
 
     auto joinStr = [](const std::vector<std::string> &v) -> std::string {

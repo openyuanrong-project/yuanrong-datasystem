@@ -7,6 +7,8 @@
 #include "pipeline/cache_reader.h"
 #include "rpc/http_server.h"
 #include "pipeline/stop.h"
+#include "benchmark/benchmark_runner.h"
+#include "benchmark/kv_client_adapter.h"
 
 #include <datasystem/kv_client.h>
 #include <datasystem/utils/connection.h>
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#include <algorithm>
 
 using namespace datasystem;
 
@@ -27,6 +30,174 @@ static std::atomic<bool> gRunning{true};
 static void SignalHandler(int sig) {
     std::cerr << "Received signal " << sig << ", shutting down..." << std::endl;
     gRunning = false;
+}
+
+static int RunBenchmarkMode(Config &cfg) {
+    SLOG_INFO("Benchmark mode: test_mode=" << static_cast<int>(cfg.testMode));
+
+    ServiceDiscoveryOptions sdOpts;
+    sdOpts.etcdAddress = cfg.etcdAddress;
+    sdOpts.clusterName = cfg.clusterName;
+    sdOpts.hostIdEnvName = cfg.hostIdEnvName;
+    auto sd = std::make_shared<ServiceDiscovery>(sdOpts);
+    Status rc = sd->Init();
+    if (!rc.IsOk()) {
+        SLOG_ERROR("ServiceDiscovery init failed: " << rc.GetMsg());
+        return 1;
+    }
+
+    ConnectOptions connOpts;
+    connOpts.serviceDiscovery = sd;
+    connOpts.connectTimeoutMs = cfg.connectTimeoutMs;
+    connOpts.requestTimeoutMs = cfg.requestTimeoutMs;
+    connOpts.enableCrossNodeConnection = cfg.enableCrossNodeConnection;
+    connOpts.fastTransportMemSize = cfg.fastTransportMemSize;
+
+    auto localClient = std::make_shared<KVClient>(connOpts);
+    rc = localClient->Init();
+    if (!rc.IsOk()) {
+        SLOG_ERROR("Local client init failed: " << rc.GetMsg());
+        return 1;
+    }
+    SLOG_INFO("Local client initialized");
+
+    std::shared_ptr<KVClient> remoteClient;
+    if (NeedsRemoteWorker(cfg.testMode)) {
+        ConnectOptions remoteOpts;
+        remoteOpts.host = cfg.remoteWorker.host;
+        remoteOpts.port = cfg.remoteWorker.port;
+        remoteOpts.connectTimeoutMs = cfg.connectTimeoutMs;
+        remoteOpts.requestTimeoutMs = cfg.requestTimeoutMs;
+        remoteOpts.enableCrossNodeConnection = cfg.enableCrossNodeConnection;
+        remoteOpts.fastTransportMemSize = cfg.fastTransportMemSize;
+        remoteClient = std::make_shared<KVClient>(remoteOpts);
+        rc = remoteClient->Init();
+        if (!rc.IsOk()) {
+            SLOG_ERROR("Remote client init failed: " << rc.GetMsg());
+            return 1;
+        }
+        SLOG_INFO("Remote client initialized: " << cfg.remoteWorker.host << ":" << cfg.remoteWorker.port);
+    }
+
+    // Determine which client does Set vs Get based on test_mode
+    std::shared_ptr<KVClient> setClient, getClient;
+    switch (cfg.testMode) {
+        case TestMode::SET_LOCAL:
+        case TestMode::GET_LOCAL:
+            setClient = localClient; getClient = localClient; break;
+        case TestMode::SET_REMOTE:
+            setClient = remoteClient; getClient = remoteClient; break;
+        case TestMode::GET_CROSS_NODE:
+            setClient = remoteClient; getClient = localClient; break;
+        case TestMode::GET_REMOTE_DIRECT:
+            setClient = remoteClient; getClient = remoteClient; break;
+        case TestMode::GET_REMOTE_CROSS:
+            setClient = localClient; getClient = remoteClient; break;
+        default:
+            SLOG_ERROR("Unknown test_mode"); return 1;
+    }
+
+    SetParam param;
+    param.writeMode = WriteMode::NONE_L2_CACHE_EVICT;
+    if (cfg.cleanupMethod == "ttl" && cfg.cleanupTtlSeconds > 0) {
+        param.ttlSecond = cfg.cleanupTtlSeconds;
+    }
+
+    KVClientAdapter setAdapter(setClient, param);
+    KVClientAdapter getAdapter(getClient, param);
+
+    uint64_t dataSize = cfg.dataSizes[0];
+    int keysPerRound = CalcKeysPerRound(cfg.workerMemoryMb, dataSize);
+
+    SLOG_INFO("Benchmark config: keys_per_round=" << keysPerRound
+              << ", threads=" << cfg.numThreads
+              << ", data_size=" << dataSize
+              << ", set_api=" << cfg.setApi
+              << ", cleanup=" << cfg.cleanupMethod
+              << ", is_get_mode=" << IsGetMode(cfg.testMode));
+
+    std::string data(dataSize, 'A');
+
+    BenchmarkStats stats;
+    BenchmarkParams params;
+    params.numThreads = cfg.numThreads;
+    params.keysPerRound = keysPerRound;
+    params.setApi = cfg.setApi;
+    params.isGetMode = IsGetMode(cfg.testMode);
+    params.cleanupMethod = cfg.cleanupMethod;
+    params.ttlSeconds = static_cast<int>(cfg.cleanupTtlSeconds);
+    params.maxRounds = cfg.totalRounds;
+    params.maxDurationMs = cfg.durationSeconds * 1000;
+    params.dataSize = dataSize;
+    params.data = data;
+
+    BenchmarkMetrics benchMetrics(cfg.outputDir);
+
+    {
+        auto startTime = std::chrono::steady_clock::now();
+        for (int round = 0; params.maxRounds == 0 || round < params.maxRounds; round++) {
+            if (params.maxDurationMs > 0) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - startTime).count();
+                if (elapsed >= params.maxDurationMs) break;
+            }
+
+            SLOG_INFO("Round " << round << " starting");
+
+            // Set phase using setAdapter
+            auto setStart = std::chrono::steady_clock::now();
+            int setOk = RunSetPhase(&setAdapter, round, 0, keysPerRound, params.setApi, data);
+            auto setEnd = std::chrono::steady_clock::now();
+            double setMs = std::chrono::duration<double, std::milli>(setEnd - setStart).count();
+            stats.totalSet += setOk;
+            {
+                double setQps = setMs > 0 ? setOk * 1000.0 / setMs : 0;
+                double avgSet = setMs / std::max(setOk, 1);
+                benchMetrics.RecordPhase(round, "set", setOk, avgSet, avgSet, avgSet, avgSet, setMs, setQps);
+            }
+
+            // Get phase using getAdapter
+            if (params.isGetMode) {
+                auto getStart = std::chrono::steady_clock::now();
+                int getOk = RunGetPhase(&getAdapter, round, 0, keysPerRound);
+                auto getEnd = std::chrono::steady_clock::now();
+                double getMs = std::chrono::duration<double, std::milli>(getEnd - getStart).count();
+                stats.totalGet += getOk;
+                double getQps = getMs > 0 ? getOk * 1000.0 / getMs : 0;
+                double avgGet = getMs / std::max(getOk, 1);
+                benchMetrics.RecordPhase(round, "get", getOk, avgGet, avgGet, avgGet, avgGet, getMs, getQps);
+            }
+
+            // Cleanup phase using setAdapter
+            if (params.cleanupMethod == "del") {
+                auto delStart = std::chrono::steady_clock::now();
+                RunDelPhase(&setAdapter, round, 0, keysPerRound);
+                auto delEnd = std::chrono::steady_clock::now();
+                double delMs = std::chrono::duration<double, std::milli>(delEnd - delStart).count();
+                stats.totalDel += keysPerRound;
+                double delQps = delMs > 0 ? keysPerRound * 1000.0 / delMs : 0;
+                double avgDel = delMs / std::max(keysPerRound, 1);
+                benchMetrics.RecordPhase(round, "del", keysPerRound, avgDel, avgDel, avgDel, avgDel, delMs, delQps);
+            }
+
+            stats.roundsCompleted++;
+
+            if (params.cleanupMethod == "ttl" && params.ttlSeconds > 0) {
+                SLOG_INFO("Waiting for TTL " << params.ttlSeconds << "s...");
+                std::this_thread::sleep_for(std::chrono::seconds(params.ttlSeconds));
+            }
+
+            SLOG_INFO("Round " << round << " complete");
+        }
+    }
+
+    benchMetrics.Flush();
+
+    SLOG_INFO("Benchmark finished: rounds=" << stats.roundsCompleted.load()
+              << ", set=" << stats.totalSet.load()
+              << ", get=" << stats.totalGet.load()
+              << ", del=" << stats.totalDel.load());
+    return 0;
 }
 
 static int RunMode(const Config &cfg) {
@@ -228,6 +399,10 @@ int main(int argc, char *argv[]) {
     if (logStream.is_open()) {
         std::cout.rdbuf(logStream.rdbuf());
         std::cerr.rdbuf(logStream.rdbuf());
+    }
+
+    if (cfg.testMode != TestMode::NONE) {
+        return RunBenchmarkMode(cfg);
     }
 
     return RunMode(cfg);

@@ -11,6 +11,20 @@ struct NodeInfo {
     std::string role;  // "writer" or "reader", empty = same as local role
 };
 
+enum class TestMode {
+    NONE = 0,
+    SET_LOCAL,
+    SET_REMOTE,
+    GET_LOCAL,
+    GET_CROSS_NODE,
+    GET_REMOTE_DIRECT,
+    GET_REMOTE_CROSS,
+};
+
+TestMode ParseTestMode(const std::string &s);
+bool NeedsRemoteWorker(TestMode mode);
+bool IsGetMode(TestMode mode);
+
 struct Config {
     int instanceId = 0;
     int listenPort = 9000;
@@ -50,6 +64,19 @@ struct Config {
     int warmupTimeoutSeconds = 300;  // Reader wait timeout for all Writer warmups
     int maxKeyPoolSize = 0;          // 0 = auto (keyPoolSize * 10)
     double targetHitRate = 0.0;      // 0 = fixed pool, 0.01-1.0 = auto-adjust pool to target hit rate
+    // Benchmark mode fields (test_mode != NONE)
+    TestMode testMode = TestMode::NONE;
+    int numThreads = 1;
+    int workerMemoryMb = 0;
+    int durationSeconds = 0;
+    int totalRounds = 0;
+    std::string setApi = "string_view";
+    std::string cleanupMethod = "del";
+    uint32_t cleanupTtlSeconds = 0;  // from set_param.ttl_second, used by cleanup_method=ttl
+    struct {
+        std::string host;
+        int port = 31501;
+    } remoteWorker;
 };
 
 // Parse "8MB" -> 8388608, "512KB" -> 524288, "1024" -> 1024
